@@ -22,6 +22,7 @@ Convert an HTML `<table>` into an Excel file, entirely in the browser.
 - **Multiple sheets.** The first table is Sheet 1; each additional table adds a sheet.
 - **Merged cells.** `colspan`/`rowspan` become merged ranges.
 - **Auto-filters.** Dropdown filters are added to header rows.
+- **Spilling mode.** Text longer than Excel's 32,767-character cell limit spills into the next columns, shifting the rest of the table over.
 - **Nested tables.** Each is extracted to its own sheet, linked from the host cell.
 - **Typed.** Ships TypeScript declarations with full types and editor hovers.
 
@@ -33,13 +34,24 @@ Rust + [`rust_xlsxwriter`](https://docs.rs/rust_xlsxwriter) compiled to WebAssem
 
 ```js
 const tx = new Tabxel();
-tx.addTable(tableEl, { sheetName });  // register a table (chainable)
+tx.addTable(tableEl, { sheetName, spill, spillThreshold });  // register a table (chainable)
 Tabxel.fromTable(tableEl, opts);      // shortcut for new Tabxel().addTable(...)
 
 await tx.toUint8Array();              // raw .xlsx bytes
 await tx.toBlob();                    // Blob (correct xlsx MIME)
 await tx.download('name.xlsx');       // trigger a browser download
 ```
+
+### Spilling mode
+
+Excel can't hold more than 32,767 characters in one cell, so by default an over-long cell makes generation fail. With spilling mode on, the text is split into chunks written into consecutive columns:
+
+```js
+tx.addTable(tableEl, { spill: true });                    // or <table data-spill="true">
+tx.addTable(tableEl, { spill: true, spillThreshold: 1000 }); // smaller chunks (max 32767)
+```
+
+Extra columns are inserted after each spilling column (enough for its longest cell) and every column to the right is shifted over, so nothing is overwritten. Header cells over that column are merged across the inserted columns; other data cells stay in its first sub-column. Nested tables inherit the setting. `data-formula` references are not rewritten when columns shift.
 
 The table must be attached to the rendered document; a `display:none` table has no computed styles or sizes to read.
 
@@ -52,6 +64,8 @@ Computed CSS supplies styling by default; a `data-*` attribute wins when present
 | `<table>`    | `data-sheet-name`    | Sheet name (else `Sheet1`, `Sheet2`, ...)                  |
 | `<table>`    | `data-autofilter`    | `"false"` disables; on by default when a header row exists |
 | `<table>`    | `data-header-rows`   | Header row count (else the `<thead>` row count)            |
+| `<table>`    | `data-spill`         | `"true"` enables spilling mode                             |
+| `<table>`    | `data-spill-threshold` | Max characters per cell when spilling (default 32767)    |
 | `<col>`      | `data-width`         | Explicit Excel column width                                |
 | `<col>`      | `data-number-format` | Column-level number format (e.g. `"$#,##0.00"`)            |
 | `<th>`/`<td>`| `data-bg`            | Background fill (`#RRGGBB`)                                 |

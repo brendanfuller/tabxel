@@ -98,4 +98,49 @@ assert(/mergeCell[^>]*ref="B1:C1"/.test(sheet1), 'colspan header merged as B1:C1
 assert(sheet1.includes('autoFilter'), 'autofilter present on Sales');
 assert(sheet1.includes('hyperlink') || /r:id/.test(sheet1), 'nested-table hyperlink present');
 
+// --- Spilling mode -----------------------------------------------------------
+// A 70,000-char cell needs 3 chunks (32767 + 32767 + 4466), so column B expands
+// into B:D and the original column C ("After") shifts over to E.
+const LONG = 'x'.repeat(70000);
+const spillDoc = document.createElement('div');
+spillDoc.innerHTML = `<table id="spill">
+  <thead><tr><th>Id</th><th>Body</th><th>After</th></tr></thead>
+  <tbody>
+    <tr><td>1</td><td>${LONG}</td><td>kept</td></tr>
+    <tr><td>2</td><td>short</td><td>also kept</td></tr>
+  </tbody>
+</table>`;
+document.body.appendChild(spillDoc);
+const spillTable = document.getElementById('spill');
+
+// Without spill mode an over-long cell is rejected by the core.
+let rejected = false;
+try {
+  await Tabxel.fromTable(spillTable).toUint8Array();
+} catch {
+  rejected = true;
+}
+assert(rejected, 'over-long cell fails without spill mode');
+
+const spillBytes = await Tabxel.fromTable(spillTable, { spill: true }).toUint8Array();
+const spillOut = '/tmp/tabxel-smoke-spill.xlsx';
+writeFileSync(spillOut, spillBytes);
+const spillSheet = execSync(`unzip -p ${spillOut} xl/worksheets/sheet1.xml`).toString();
+const spillStrings = execSync(`unzip -p ${spillOut} xl/sharedStrings.xml`, {
+  maxBuffer: 1 << 24,
+}).toString();
+const shared = [...spillStrings.matchAll(/<t[^>]*>([^<]*)<\/t>/g)].map((m) => m[1]);
+const cellStr = (ref) => {
+  const m = spillSheet.match(new RegExp(`<c r="${ref}"[^>]*t="s"[^>]*><v>(\\d+)</v>`));
+  return m ? shared[Number(m[1])] : undefined;
+};
+assert(cellStr('B2')?.length === 32767, 'spill chunk 1 in B2 is 32767 chars');
+assert(cellStr('C2')?.length === 32767, 'spill chunk 2 in C2 is 32767 chars');
+assert(cellStr('D2')?.length === 70000 - 2 * 32767, 'spill remainder in D2');
+assert(cellStr('E2') === 'kept', 'next column shifted from C to E');
+assert(cellStr('B3') === 'short' && cellStr('E3') === 'also kept', 'other rows shift too');
+assert(cellStr('E1') === 'After', 'header shifted to E1');
+assert(/mergeCell[^>]*ref="B1:D1"/.test(spillSheet), 'spilled column header merged B1:D1');
+assert(/autoFilter[^>]*ref="A1:E3"/.test(spillSheet), 'autofilter widened to A1:E3');
+
 console.log('\nALL SMOKE CHECKS PASSED ->', out);

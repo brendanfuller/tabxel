@@ -135,14 +135,119 @@ function cellText(cell) {
   return clone.textContent.trim();
 }
 
+/** Excel's hard limit on characters in a single cell. */
+export const EXCEL_MAX_CELL_CHARS = 32767;
+
+/**
+ * Split `text` into chunks of at most `limit` UTF-16 code units, never splitting a
+ * surrogate pair (so each chunk is valid Unicode and fits Excel's per-cell limit).
+ */
+function chunkText(text, limit) {
+  const chunks = [];
+  let i = 0;
+  while (i < text.length) {
+    let end = Math.min(i + limit, text.length);
+    // Don't cut between a high and low surrogate.
+    if (end < text.length && end > i + 1) {
+      const code = text.charCodeAt(end - 1);
+      if (code >= 0xd800 && code <= 0xdbff) end--;
+    }
+    chunks.push(text.slice(i, end));
+    i = end;
+  }
+  return chunks;
+}
+
+/**
+ * Spilling mode: any text cell longer than `threshold` is split into consecutive
+ * chunks written into the columns to its right. To make room, extra columns are
+ * inserted right after each spilling column and every column to the right of it is
+ * shifted over, so no other data is overwritten.
+ *
+ * - The inserted columns copy the source column's width/number format.
+ * - Header cells (and already-merged cells) over a spilled column are widened to
+ *   cover the inserted columns, so the header still reads as one column.
+ * - Ordinary single data cells in a spilled column stay in its first sub-column
+ *   (no extra merges, so sorting/filtering keep working).
+ *
+ * Mutates and returns `sheet`.
+ */
+function applySpill(sheet, headerRows, threshold) {
+  const limit = Math.max(1, Math.min(EXCEL_MAX_CELL_CHARS, Math.floor(threshold)));
+
+  // Pass 1: how many extra columns does each original column need?
+  const extra = new Array(sheet.cols.length).fill(0);
+  const chunksOf = new Map();
+  for (const cell of sheet.cells) {
+    if (cell.value.kind !== 'text' || cell.value.v.length <= limit) continue;
+    const chunks = chunkText(cell.value.v, limit);
+    chunksOf.set(cell, chunks);
+    extra[cell.col] = Math.max(extra[cell.col] || 0, chunks.length - 1);
+  }
+  if (chunksOf.size === 0) return sheet;
+
+  // newStart[c]: where original column c begins after the shift.
+  const newStart = [];
+  let offset = 0;
+  for (let c = 0; c < extra.length; c++) {
+    newStart[c] = c + offset;
+    offset += extra[c] || 0;
+  }
+  const lastOf = (c) => newStart[c] + (extra[c] || 0); // last sub-column of c
+
+  const cells = [];
+  for (const cell of sheet.cells) {
+    const first = cell.col;
+    const last = cell.col + cell.col_span - 1;
+    const chunks = chunksOf.get(cell);
+
+    if (chunks) {
+      // One chunk per column; the last chunk also covers anything the original
+      // cell spanned beyond its first column.
+      const start = newStart[first];
+      chunks.forEach((v, k) => {
+        const col = start + k;
+        const end = k === chunks.length - 1 ? Math.max(col, lastOf(last)) : col;
+        cells.push({
+          ...cell,
+          col,
+          col_span: end - col + 1,
+          value: { kind: 'text', v },
+          link: k === 0 ? cell.link : null,
+        });
+      });
+      continue;
+    }
+
+    const widen = cell.row < headerRows || cell.col_span > 1;
+    const col = newStart[first];
+    const end = widen ? lastOf(last) : newStart[last];
+    cells.push({ ...cell, col, col_span: end - col + 1 });
+  }
+
+  const cols = [];
+  sheet.cols.forEach((spec, c) => {
+    for (let k = 0; k <= (extra[c] || 0); k++) cols.push({ ...spec });
+  });
+
+  sheet.cells = cells;
+  sheet.cols = cols;
+  if (sheet.autofilter) {
+    const [r1, , r2] = sheet.autofilter;
+    sheet.autofilter = [r1, 0, r2, cols.length - 1];
+  }
+  return sheet;
+}
+
 /**
  * Extract one table into a sheet payload.
  * @param {HTMLTableElement} table
  * @param {string} sheetName  final (already-unique) sheet name
  * @param {(nestedEl: HTMLTableElement, suggestedName: string) => string} onNested
  *        called for each nested table; returns the internal link target to store.
+ * @param {{ spill?: boolean, spillThreshold?: number }} [options]
  */
-export function extractTable(table, sheetName, onNested) {
+export function extractTable(table, sheetName, onNested, options = {}) {
   const rows = Array.from(table.rows); // render order across thead/tbody/tfoot
   const occupied = new Set();
   const key = (r, c) => `${r}:${c}`;
@@ -198,9 +303,20 @@ export function extractTable(table, sheetName, onNested) {
 
   const colCount = maxCol;
   const cols = buildCols(table, rows, colCount);
-  const autofilter = buildAutofilter(table, rows, colCount);
+  const headerRows = headerRowCount(table, rows);
+  const autofilter = buildAutofilter(table, rows, colCount, headerRows);
+  const sheet = { name: sheetName, cols, cells, autofilter };
 
-  return { name: sheetName, cols, cells, autofilter };
+  const spill = options.spill ?? table.dataset.spill === 'true';
+  if (spill) {
+    const threshold =
+      options.spillThreshold ??
+      (table.dataset.spillThreshold !== undefined
+        ? parseInt(table.dataset.spillThreshold, 10)
+        : EXCEL_MAX_CELL_CHARS);
+    applySpill(sheet, headerRows, Number.isFinite(threshold) ? threshold : EXCEL_MAX_CELL_CHARS);
+  }
+  return sheet;
 }
 
 /** Per-column width/format specs (computed first-row width as default; <col> overrides). */
@@ -229,22 +345,22 @@ function buildCols(table, rows, colCount) {
   return cols;
 }
 
+/** Number of header rows: data-header-rows, else <thead> rows, else a leading all-<th> row. */
+function headerRowCount(table, rows) {
+  if (table.dataset.headerRows !== undefined) {
+    return parseInt(table.dataset.headerRows, 10) || 0;
+  }
+  if (table.tHead) return table.tHead.rows.length;
+  // Treat a leading all-<th> row as a header.
+  const first = rows[0];
+  const allTh = first && Array.from(first.cells).every((c) => c.tagName === 'TH');
+  return allTh ? 1 : 0;
+}
+
 /** Autofilter rectangle over [last header row .. last row], unless disabled. */
-function buildAutofilter(table, rows, colCount) {
+function buildAutofilter(table, rows, colCount, headerRows) {
   if (colCount === 0 || rows.length === 0) return null;
   if (table.dataset.autofilter === 'false') return null;
-
-  let headerRows;
-  if (table.dataset.headerRows !== undefined) {
-    headerRows = parseInt(table.dataset.headerRows, 10) || 0;
-  } else if (table.tHead) {
-    headerRows = table.tHead.rows.length;
-  } else {
-    // Treat a leading all-<th> row as a header.
-    const first = rows[0];
-    const allTh = first && Array.from(first.cells).every((c) => c.tagName === 'TH');
-    headerRows = allTh ? 1 : 0;
-  }
 
   // Enable by default only when there is a header AND at least one data row.
   if (table.dataset.autofilter === undefined && headerRows === 0) return null;
