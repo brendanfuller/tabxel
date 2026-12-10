@@ -8,6 +8,26 @@ export interface AddTableOptions {
    * Excel rules apply (<=31 chars; `[ ] : * ? / \` are stripped; made unique).
    */
   sheetName?: string;
+
+  /**
+   * Spilling mode. Excel caps a cell at 32,767 characters; with `spill: true`, any
+   * text cell longer than {@link spillThreshold} is split into chunks written into
+   * consecutive columns. Extra columns are inserted after each spilling column and
+   * every column to its right is shifted over, so no data is overwritten. Header
+   * cells over a spilled column are merged across the inserted columns.
+   *
+   * Overrides the table's `data-spill="true"`. Default `false` (an over-long cell
+   * makes generation fail). Nested tables inherit this setting.
+   *
+   * Note: `data-formula` references are not rewritten when columns shift.
+   */
+  spill?: boolean;
+
+  /**
+   * Max characters per cell when spilling. Defaults to (and is capped at) Excel's
+   * limit of 32,767. Overrides the table's `data-spill-threshold`.
+   */
+  spillThreshold?: number;
 }
 
 /**

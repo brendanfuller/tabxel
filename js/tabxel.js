@@ -53,17 +53,19 @@ function buildBook(entries) {
 
   entries.forEach((entry, i) => {
     const base = entry.options.sheetName || entry.el.dataset.sheetName || `Sheet${i + 1}`;
-    queue.push({ el: entry.el, name: uniqueSheetName(base, used) });
+    const { spill, spillThreshold } = entry.options;
+    queue.push({ el: entry.el, name: uniqueSheetName(base, used), spill: { spill, spillThreshold } });
   });
 
   while (queue.length) {
     const item = queue.shift();
     const sheet = extractTable(item.el, item.name, (nestedEl, suggestedBase) => {
       const nestedName = uniqueSheetName(suggestedBase, used);
-      queue.push({ el: nestedEl, name: nestedName });
+      // Nested tables inherit the parent's spill options.
+      queue.push({ el: nestedEl, name: nestedName, spill: item.spill });
       // Internal hyperlink target understood by rust_xlsxwriter.
       return `internal:'${nestedName.replace(/'/g, "''")}'!A1`;
-    });
+    }, item.spill);
     sheets.push(sheet);
   }
 
@@ -79,7 +81,7 @@ export class Tabxel {
    * Register a table. The first registered table becomes Sheet 1; each subsequent
    * one becomes an additional sheet.
    * @param {HTMLTableElement} el
-   * @param {{ sheetName?: string }} [options]
+   * @param {{ sheetName?: string, spill?: boolean, spillThreshold?: number }} [options]
    */
   addTable(el, options = {}) {
     if (!el || el.tagName !== 'TABLE') {
